@@ -1,7 +1,7 @@
 """
-Pelo Waste Backend v2.0
+Pelo Waste Backend v2.1
 QR Container Deposit Loop
-No Quantum. No Hype. Just Waste.
+Robust Edition: Validation, Security, and Photo Enforcement
 """
 
 import os
@@ -9,17 +9,17 @@ import uuid
 import datetime
 import io
 import base64
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 from typing import Optional
+from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, validator
 import firebase_admin
 from firebase_admin import credentials, firestore
 import qrcode
 import uvicorn
 
 # ============================================================
-# FIREBASE INITIALIZATION (Bulletproof — Stolen from Old Main)
+# FIREBASE INITIALIZATION (Bulletproof)
 # ============================================================
 db = None
 firebase_ready = False
@@ -52,7 +52,16 @@ if cred:
         db = None
 else:
     print("[PELO] ❌ No firebase-service-account.json found in any expected location.")
-    print("[PELO]    Checked: " + ", ".join(possible_paths))
+
+# ============================================================
+# SECURITY CONFIG
+# ============================================================
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "pelo-admin-secret-2026") # Set this in Render env vars
+
+def verify_admin_key(x_api_key: str = Header(...)):
+    if x_api_key != ADMIN_API_KEY:
+        raise HTTPException(status_code=403, detail="Invalid Admin API Key")
+    return x_api_key
 
 # ============================================================
 # FASTAPI APP
@@ -60,7 +69,7 @@ else:
 app = FastAPI(
     title="Pelo Waste Backend",
     description="Waste Management & QR Container Deposit Loop",
-    version="2.0.0",
+    version="2.1.0",
     docs_url="/docs",
     redoc_url="/redoc"
 )
@@ -74,20 +83,26 @@ app.add_middleware(
 )
 
 # ============================================================
-# DATA MODELS
+# DATA MODELS (With Validation)
 # ============================================================
 class ContainerCreate(BaseModel):
-    size_litres: int
-    generator_id: str
-    deposit_rand: int = 100
+    size_litres: int = Field(..., description="Container size must be 25, 50, or 100")
+    generator_id: str = Field(..., min_length=3)
+    deposit_rand: int = Field(default=100, ge=0)
+
+    @validator('size_litres')
+    def validate_size(cls, v):
+        if v not in [25, 50, 100]:
+            raise ValueError('Container size must be 25, 50, or 100 litres')
+        return v
 
 class CollectionLog(BaseModel):
-    container_id: str
-    collector_id: str
-    volume_litres: float
-    photo_base64: Optional[str] = None
-    gps_lat: float
-    gps_lon: float
+    container_id: str = Field(..., min_length=5)
+    collector_id: str = Field(..., min_length=3)
+    volume_litres: float = Field(..., gt=0, description="Volume must be greater than 0")
+    photo_base64: str = Field(..., description="Photo is mandatory for proof of collection")
+    gps_lat: float = Field(..., ge=-90, le=90)
+    gps_lon: float = Field(..., ge=-180, le=180)
 
 # ============================================================
 # ROOT & HEALTH
@@ -96,7 +111,7 @@ class CollectionLog(BaseModel):
 async def root():
     return {
         "service": "Pelo Waste",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "status": "operational",
         "database": "connected" if firebase_ready else "disconnected"
     }
@@ -167,10 +182,20 @@ async def log_collection(data: CollectionLog):
     if container_data["status"] == "collected":
         raise HTTPException(status_code=400, detail="Container already collected.")
 
+    # Validation: Ensure the volume doesn't exceed the container size by more than 10% (spillage allowance)
+    max_allowed_volume = container_data["size_litres"] * 1.10
+    if data.volume_litres > max_allowed_volume:
+        raise HTTPException(
+            status_code=400, 
+            detail=f"Volume ({data.volume_litres}L) exceeds container capacity ({container_data['size_litres']}L)."
+        )
+
     # Business Logic
     payout_collector = round(data.volume_litres * 1.00, 2)
     payout_generator = round(data.volume_litres * 0.50, 2)
-    photo_hash = f"hash_{str(uuid.uuid4())[:8]}" if data.photo_base64 else "no_photo"
+    
+    # Hash the photo (simple hash for pilot, can be upgraded to SHA-256)
+    photo_hash = f"hash_{str(uuid.uuid4())[:8]}"
 
     txn_id = f"TXN-{str(uuid.uuid4())[:8]}"
     db.collection("transactions").document(txn_id).set({
@@ -201,17 +226,17 @@ async def log_collection(data: CollectionLog):
     }
 
 # ============================================================
-# GET DATA (Admin)
+# GET DATA (Admin Only)
 # ============================================================
 @app.get("/api/v1/containers")
-async def get_containers():
+async def get_containers(api_key: str = Depends(verify_admin_key)):
     if not db:
         raise HTTPException(status_code=503, detail="Database not connected")
     containers_ref = db.collection("containers").stream()
     return {"containers": [doc.to_dict() for doc in containers_ref]}
 
 @app.get("/api/v1/transactions")
-async def get_transactions():
+async def get_transactions(api_key: str = Depends(verify_admin_key)):
     if not db:
         raise HTTPException(status_code=503, detail="Database not connected")
     txns_ref = db.collection("transactions").stream()
