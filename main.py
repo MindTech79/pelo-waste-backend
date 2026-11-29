@@ -1,7 +1,7 @@
 """
-Pelo Waste Backend v2.1
+Pelo Waste Backend v2.2
 QR Container Deposit Loop
-Robust Edition: Validation, Security, and Photo Enforcement
+Robust Edition: Validation, Security, Photo Enforcement, QR Retrieval
 """
 
 import os
@@ -56,7 +56,7 @@ else:
 # ============================================================
 # SECURITY CONFIG
 # ============================================================
-ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "pelo-admin-secret-2026") # Set this in Render env vars
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "pelo-admin-secret-2026")
 
 def verify_admin_key(x_api_key: str = Header(...)):
     if x_api_key != ADMIN_API_KEY:
@@ -69,7 +69,7 @@ def verify_admin_key(x_api_key: str = Header(...)):
 app = FastAPI(
     title="Pelo Waste Backend",
     description="Waste Management & QR Container Deposit Loop",
-    version="2.1.0",
+    version="2.2.0",
     docs_url="/docs",
     redoc_url="/redoc"
 )
@@ -111,7 +111,7 @@ class CollectionLog(BaseModel):
 async def root():
     return {
         "service": "Pelo Waste",
-        "version": "2.1.0",
+        "version": "2.2.0",
         "status": "operational",
         "database": "connected" if firebase_ready else "disconnected"
     }
@@ -164,6 +164,35 @@ async def register_container(data: ContainerCreate):
     }
 
 # ============================================================
+# GET QR STICKER (Regenerate for Printing)
+# ============================================================
+@app.get("/api/v1/qr/{container_id}")
+async def get_qr_sticker(container_id: str):
+    if not db:
+        raise HTTPException(status_code=503, detail="Database not connected")
+    
+    # Verify container exists
+    container = db.collection("containers").document(container_id).get()
+    if not container.exists:
+        raise HTTPException(status_code=404, detail="Container not found")
+
+    # Regenerate QR Code
+    qr = qrcode.QRCode(version=1, box_size=10, border=5)
+    qr.add_data(container_id)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+
+    buffered = io.BytesIO()
+    img.save(buffered, format="PNG")
+    qr_base64 = base64.b64encode(buffered.getvalue()).decode("utf-8")
+
+    return {
+        "status": "success",
+        "container_id": container_id,
+        "qr_code_image": qr_base64
+    }
+
+# ============================================================
 # COLLECTION LOG
 # ============================================================
 @app.post("/api/v1/collection/log")
@@ -182,7 +211,7 @@ async def log_collection(data: CollectionLog):
     if container_data["status"] == "collected":
         raise HTTPException(status_code=400, detail="Container already collected.")
 
-    # Validation: Ensure the volume doesn't exceed the container size by more than 10% (spillage allowance)
+    # Validation: Ensure the volume doesn't exceed the container size by more than 10%
     max_allowed_volume = container_data["size_litres"] * 1.10
     if data.volume_litres > max_allowed_volume:
         raise HTTPException(
@@ -194,7 +223,6 @@ async def log_collection(data: CollectionLog):
     payout_collector = round(data.volume_litres * 1.00, 2)
     payout_generator = round(data.volume_litres * 0.50, 2)
     
-    # Hash the photo (simple hash for pilot, can be upgraded to SHA-256)
     photo_hash = f"hash_{str(uuid.uuid4())[:8]}"
 
     txn_id = f"TXN-{str(uuid.uuid4())[:8]}"
