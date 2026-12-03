@@ -1,13 +1,14 @@
 """
-Pelo Waste Backend v2.3.0
-QR Container Deposit Loop — Production Hardened
-- Public QR image endpoint
+Pelo Waste Backend v2.3.1
+QR Container Deposit Loop — Production Hardened + Secured Write Endpoints
+- Public QR image endpoint (D1)
 - Firebase Storage photo persistence (D2)
 - Driver & generator payout totals (D3)
 - Rate limiting (D4)
 - Container ID regex validation
 - Structured 409 conflict on re-collection
 - Idempotency-Key support
+- X-API-Key on ALL write endpoints (B2 fix)
 """
 
 import os
@@ -82,14 +83,13 @@ def verify_admin_key(x_api_key: str = Header(...)):
 # ============================================================
 # RATE LIMITER (in-memory, per IP)
 # ============================================================
-RATE_LIMIT_WINDOW = 3600  # 1 hour
-RATE_LIMIT_MAX = 20       # 20 registrations per hour per IP
+RATE_LIMIT_WINDOW = 3600
+RATE_LIMIT_MAX = 20
 _rate_limit_store: Dict[str, list] = defaultdict(list)
 
 def check_rate_limit(request: Request):
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
-    # Clean old entries
     _rate_limit_store[client_ip] = [t for t in _rate_limit_store[client_ip] if now - t < RATE_LIMIT_WINDOW]
     if len(_rate_limit_store[client_ip]) >= RATE_LIMIT_MAX:
         raise HTTPException(
@@ -105,23 +105,14 @@ def check_rate_limit(request: Request):
 app = FastAPI(
     title="Pelo Waste Backend",
     description="Waste Management & QR Container Deposit Loop — Production Hardened",
-    version="2.3.0",
+    version="2.3.1",
     docs_url="/docs",
     redoc_url="/redoc"
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://pelo-data-collection.onrender.com",
-        "https://mindtech-industrial-portal.onrender.com",
-        "https://mindtech-driver-portal.onrender.com",
-        "https://mindtech-waste-management-engine.onrender.com",
-        "https://pelo-waste-management-system-dashboard.onrender.com",
-        "http://localhost:3000",
-        "http://localhost:8080",
-        "*"
-    ],
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -170,38 +161,22 @@ def generate_qr_base64(container_id: str) -> str:
     return base64.b64encode(buffered.getvalue()).decode("utf-8")
 
 def upload_photo_to_storage(base64_data: str, txn_id: str) -> dict:
-    """
-    Decode base64, compute SHA-256, upload to Firebase Storage.
-    Returns { "url": ..., "hash": ..., "size_bytes": ... }
-    Falls back gracefully if photo is placeholder/empty.
-    """
     if not base64_data or len(base64_data) < 20:
         return {"url": None, "hash": None, "size_bytes": 0, "skipped": True}
-
-    # Strip data URL prefix if present
     clean_b64 = base64_data.split(",")[-1] if "," in base64_data else base64_data
-
     try:
         raw_bytes = base64.b64decode(clean_b64)
     except Exception:
         return {"url": None, "hash": None, "size_bytes": 0, "skipped": True, "error": "invalid_base64"}
-
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
-
     if not bucket:
         return {"url": None, "hash": sha256, "size_bytes": len(raw_bytes), "skipped": True, "error": "storage_unavailable"}
-
     try:
         blob_path = f"proofs/collections/{txn_id}.jpg"
         blob = bucket.blob(blob_path)
         blob.upload_from_string(raw_bytes, content_type="image/jpeg")
         blob.make_public()
-        return {
-            "url": blob.public_url,
-            "hash": sha256,
-            "size_bytes": len(raw_bytes),
-            "path": blob_path,
-        }
+        return {"url": blob.public_url, "hash": sha256, "size_bytes": len(raw_bytes), "path": blob_path}
     except Exception as e:
         print(f"[PELO] ⚠️ Storage upload failed: {e}")
         return {"url": None, "hash": sha256, "size_bytes": len(raw_bytes), "error": str(e)}
@@ -213,7 +188,7 @@ def upload_photo_to_storage(base64_data: str, txn_id: str) -> dict:
 async def root():
     return {
         "service": "Pelo Waste",
-        "version": "2.3.0",
+        "version": "2.3.1",
         "status": "operational",
         "database": "connected" if firebase_ready else "disconnected",
         "storage": "connected" if bucket else "disconnected"
@@ -229,10 +204,14 @@ async def health():
     }
 
 # ============================================================
-# CONTAINER REGISTRATION (rate limited)
+# CONTAINER REGISTRATION — NOW SECURED (B2 fix)
 # ============================================================
 @app.post("/api/v1/containers/register")
-async def register_container(data: ContainerCreate, request: Request):
+async def register_container(
+    data: ContainerCreate,
+    request: Request,
+    api_key: str = Depends(verify_admin_key)  # B2 FIX: Admin key required
+):
     if not db:
         raise HTTPException(status_code=503, detail="Database not connected")
 
@@ -264,7 +243,7 @@ async def register_container(data: ContainerCreate, request: Request):
     }
 
 # ============================================================
-# GET QR STICKER — JSON (admin) + Image (public D1)
+# GET QR STICKER
 # ============================================================
 @app.get("/api/v1/qr/{container_id}")
 async def get_qr_sticker(container_id: str):
@@ -281,13 +260,11 @@ async def get_qr_sticker(container_id: str):
 
 @app.get("/api/v1/qr/{container_id}/image")
 async def get_qr_image(container_id: str):
-    """D1: Public image endpoint — no admin key. Container ID is the secret."""
     if not db:
         raise HTTPException(status_code=503, detail="Database not connected")
     container = db.collection("containers").document(container_id).get()
     if not container.exists:
         raise HTTPException(status_code=404, detail="Container not found")
-
     qr = qrcode.QRCode(version=1, box_size=10, border=5)
     qr.add_data(container_id)
     qr.make(fit=True)
@@ -295,7 +272,6 @@ async def get_qr_image(container_id: str):
     buffered = io.BytesIO()
     img.save(buffered, format="PNG")
     buffered.seek(0)
-
     return Response(
         content=buffered.read(),
         media_type="image/png",
@@ -303,17 +279,17 @@ async def get_qr_image(container_id: str):
     )
 
 # ============================================================
-# COLLECTION LOG (D2 + D3 + structured 409)
+# COLLECTION LOG — NOW SECURED (B2 fix)
 # ============================================================
 @app.post("/api/v1/collection/log")
 async def log_collection(
     data: CollectionLog,
-    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    api_key: str = Depends(verify_admin_key)  # B2 FIX: Admin key required
 ):
     if not db:
         raise HTTPException(status_code=503, detail="Database not connected")
 
-    # Idempotency check
     if idempotency_key:
         existing = db.collection("idempotency_keys").document(idempotency_key).get()
         if existing.exists:
@@ -330,7 +306,6 @@ async def log_collection(
     container_data = container.to_dict()
 
     if container_data.get("status") == "collected":
-        # Structured 409 with prior transaction reference
         raise HTTPException(
             status_code=409,
             detail={
@@ -353,7 +328,6 @@ async def log_collection(
     txn_id = f"TXN-{str(uuid.uuid4())[:8]}"
     now = datetime.datetime.utcnow().isoformat()
 
-    # D2: Upload photo to Firebase Storage
     photo_meta = upload_photo_to_storage(data.photo_base64, txn_id)
 
     txn_payload = {
@@ -374,7 +348,6 @@ async def log_collection(
 
     db.collection("transactions").document(txn_id).set(txn_payload)
 
-    # D3: Atomic increments on driver + generator
     try:
         db.collection("drivers").document(data.collector_id).set({
             "total_collections": firestore.Increment(1),
@@ -408,7 +381,6 @@ async def log_collection(
         "photo_hash": photo_meta.get("hash"),
     }
 
-    # Cache idempotency result
     if idempotency_key:
         try:
             db.collection("idempotency_keys").document(idempotency_key).set({
@@ -439,11 +411,10 @@ async def get_transactions(api_key: str = Depends(verify_admin_key)):
     return {"transactions": [doc.to_dict() for doc in txns_ref]}
 
 # ============================================================
-# STATS ENDPOINT (D5 — for dashboard)
+# STATS ENDPOINT
 # ============================================================
 @app.get("/api/v1/stats")
 async def get_stats(api_key: str = Depends(verify_admin_key)):
-    """Aggregate stats for dashboard — no full scan needed by frontend."""
     if not db:
         raise HTTPException(status_code=503, detail="Database not connected")
 
