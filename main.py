@@ -1,6 +1,7 @@
 """
-Pelo Waste Backend v2.3.2
+Pelo Waste Backend v2.3.3
 Waste Management, QR Container Deposit Loop & Zero-Trust Attestation API
+- Added pelo-poc.onrender.com to CORS origins
 - Public /health, /api/v1/verify/chsh, /api/v1/apps/pelo/status & /api/v1/verify/certificate/{hash}
 - Secured X-API-Key write endpoints (/api/v1/containers/register, /api/v1/collection/log)
 - Atomic Firestore transactions for collection logging & payouts
@@ -32,7 +33,7 @@ import uvicorn
 # ============================================================
 # CONFIGURATION & FIREBASE INITIALIZATION
 # ============================================================
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.3.3"
 SA_PATENT_REF = "SA 2026/05142"
 CANONICAL_ANCHOR = {
     "chsh_s": 2.76,
@@ -61,6 +62,7 @@ default_origins = [
     "https://mindtech-driver-portal.onrender.com",
     "https://mindtech-industrial-portal.onrender.com",
     "https://pelo-complete.onrender.com",
+    "https://pelo-poc.onrender.com",                    # ← ADDED v2.3.3
     "http://localhost:3000",
     "http://localhost:5173",
     "http://localhost:8000",
